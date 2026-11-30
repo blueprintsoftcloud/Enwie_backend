@@ -1,187 +1,346 @@
-# Coupon Usage Count on Cancellation: Issue & Implementation Guide
+# Technical Implementation Documentation: Last Two Changes
 
-This technical document details the root cause of the coupon deduction issue during payment checkout, the cancellation architecture, and the exact backend and frontend code implementations to resolve it across codebases.
-
----
-
-## 1. Problem Description & Root Cause
-
-### The Problem
-When a customer applies a coupon (especially a single-use coupon with `maxUses: 1`) and proceeds to the payment gateway:
-* If the customer cancels the payment popup,
-* If the payment fails or is declined, or
-* If the order is cancelled by an admin or abandoned session cleanup,
-
-the coupon remains permanently consumed. In the admin dashboard (`CouponManagement.tsx`), the coupon gets labeled as **"Expired"** even though the calendar expiration date has not arrived.
+This document provides complete, step-by-step code and configuration instructions for the two recent features/fixes implemented in the Amore storefront. You can directly copy and adapt these changes to other codebases.
 
 ---
 
-### Why the Count Decreased Before Payment Completed
-When the customer clicks **"Pay Online"**:
-1. The frontend calls `POST /api/order/create` (or checkout endpoint).
-2. The backend creates an order record with `orderStatus: "PROCESSING"` and `paymentStatus: "PENDING"`.
-3. In that **same initial database transaction** (before the customer even submits card/UPI credentials), the backend increments the coupon usage:
-   ```ts
-   if (resolvedCouponId) {
-     await tx.coupon.update({
-       where: { id: resolvedCouponId },
-       data: { usedCount: { increment: 1 } },
-     });
-   }
-   ```
+## 1. Category Attribute Filter 500 Error Fix (`Kg`, `gm` Filters)
+
+### Overview & Problem Statement
+* **Symptom:** Selecting dynamic category filters (such as `Kg`, `gm`) resulted in an HTTP 500 error: `{"message": "error in products fetching by the selected category ID"}`.
+* **Root Cause 1 (Frontend):** The API `/user/shop/categories/:categoryId/filters` returns attributes with values having `ids: string[]` (multiple leaf category attribute value IDs). The frontend was reading `val.id` (singular), which was `undefined`, passing `?attributeValueIds=undefined` in query parameters.
+* **Root Cause 2 (Backend):** The backend utility `buildAttributeValueWhereConditions` split the CSV by commas and checked only `Boolean(s)`. The string `"undefined"` is truthy in JavaScript, so it was passed directly into Prisma/MongoDB query `where: { id: { in: ids } }`, causing MongoDB to throw a `CastError: Cast to ObjectId failed for value "undefined" at path "_id"`.
 
 ---
 
-### Why the Coupon Was Not Restored on Cancellation
-When an order was cancelled, the system executed the inventory rollback function (`restoreStockNow()`).  
-However, that function **only returned product stock** back into inventory and **completely omitted coupon restoration**. As a result:
-* Product quantities were restored.
-* The coupon's `usedCount` remained permanently incremented by 1.
+### File 1: Backend Fix
+**Path:** `backend/src/utils/attributeFilter.ts`
 
----
+#### Code Modification:
+Add hexadecimal 24-character ObjectId regex validation (`/^[0-9a-fA-F]{24}$/`) so invalid or non-ObjectId values like `"undefined"` are safely stripped.
 
-### Why the Admin Dashboard Showed "Expired"
-In `frontend/src/dashboard/CouponManagement.tsx`:
-```ts
-const isExpired = (c: Coupon) =>
-  (c.expiresAt != null && new Date(c.expiresAt) < new Date()) ||
-  (c.maxUses != null && c.usedCount >= c.maxUses);
-```
-When `maxUses` is `1`, once `usedCount` reaches `1`, the condition `usedCount >= maxUses` (`1 >= 1`) evaluates to `true`. The UI marks the coupon as **"Expired"** because all allowed usages were consumed.
+```typescript
+// Location: backend/src/utils/attributeFilter.ts
+// Function: buildAttributeValueWhereConditions
 
----
+export const buildAttributeValueWhereConditions = async (idsCsv: string): Promise<AttributeFilterResult> => {
+  // Filter out empty strings AND any values that are not valid 24-char hex ObjectIds
+  const ids = idsCsv
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => Boolean(s) && /^[0-9a-fA-F]{24}$/.test(s));
 
-## 2. Cancellation Architecture
+  if (ids.length === 0) return { conditions: [], variantNarrowing: new Map() };
 
-An uncompleted or cancelled order can enter the cancellation pipeline through 4 distinct entry points:
-
-1. **Customer Dismisses Payment Gateway Popup**:  
-   The customer closes the Razorpay modal or clicks cancel (`POST /api/order/cancel/:id` -> `cancelOrder`).
-2. **Payment Gateway Webhook Failure**:  
-   The gateway notifies the server that payment failed or timed out (`POST /api/order/razorpay-webhook` -> `handleRazorpayWebhook`).
-3. **Admin Manual Cancellation**:  
-   An administrator cancels the order from the admin dashboard (`PUT /api/orders/update-status/:id` -> `updateStatus`).
-4. **Automated Abandoned Order Cleanup**:  
-   A background job periodically cleans up stale `PROCESSING` orders older than 30 minutes (`cleanupAbandonedOrders`).
-
-All 4 pathways route to a single unified rollback function: **`restoreStockNow()`** in `backend/src/services/inventory.service.ts`.  
-Placing the coupon restoration inside this function guarantees that **all 4 cancellation scenarios are restored accurately in one place**.
-
----
-
-## 3. Backend Implementation
-
-### File: `backend/src/services/inventory.service.ts`
-
-#### Step 1: Import the `Coupon` Model
-Add `Coupon` to the Mongoose models import:
-```ts
-import { Product, ProductVariant, Order, Coupon } from "../models/mongoose";
-```
-
-#### Step 2: Add Coupon Restoration Logic in `restoreStockNow()`
-Inside `restoreStockNow(data: RestoreStockJobData)`, directly after the atomic `Order.findOneAndUpdate` claim, add the coupon rollback logic:
-
-```ts
-const restoreStockNow = async (data: RestoreStockJobData) => {
-  // 1. Atomic compare-and-swap idempotency guard
-  // Only the FIRST cancellation execution can flip stockRestored from false -> true.
-  const claimed = await Order.findOneAndUpdate(
-    { _id: data.orderId, stockRestored: { $ne: true } },
-    { $set: { stockRestored: true } },
-  );
-  if (!claimed) {
-    logger.info(`[inventory] restore-stock for order ${data.orderId} already applied — skipping (idempotent)`);
-    return;
-  }
-
-  // 2. [COUPON RESTORATION FIX]
-  // Decrement coupon usage if a coupon was redeemed on this cancelled order
-  if (claimed.couponId) {
-    try {
-      await Coupon.updateOne(
-        { _id: claimed.couponId, usedCount: { $gt: 0 } }, // Safety check: never drop below 0
-        { $inc: { usedCount: -1 } }                        // Restores 1 usage count
-      );
-      logger.info(`[inventory] Restored coupon ${claimed.couponId} usage for cancelled order ${data.orderId}`);
-    } catch (couponErr) {
-      logger.error(`[inventory] Failed to restore coupon usage for order ${data.orderId}`, couponErr);
-    }
-  }
-
-  // 3. Existing inventory stock restoration continues...
-  for (const item of data.items) {
-    if (item.variantId) {
-      await ProductVariant.updateOne({ _id: item.variantId }, { $inc: { stock: item.quantity } });
-      await syncProductFromVariants(item.productId);
-    } else {
-      await Product.updateOne({ _id: item.productId }, { $inc: { stock: item.quantity } });
-    }
-  }
-};
+  const values = await prisma.categoryAttributeValue.findMany({
+    where: { id: { in: ids } },
+    include: { attribute: { select: { name: true } } },
+  });
+  
+  // (Remaining implementation stays unchanged...)
 ```
 
 ---
 
-## 4. Frontend Implementation
+### File 2: Frontend Fix
+**Path:** `frontend/src/cart/CategoryProductPage.tsx`
 
-### File: `frontend/src/cart/CheckoutPage.tsx`
+#### 2.1 Sanitize API Query Parameters
+In `fetchProductsByCategory`, ensure only valid IDs are attached to the API request:
 
-When the customer dismisses the payment modal or the payment fails, the frontend must inform the backend to release the order and trigger `restoreStockNow()`.
+```typescript
+// Location: inside fetchProductsByCategory()
+
+const validAttrValueIds = activeAttrValueIds.filter(
+  (id) => Boolean(id) && id !== "undefined"
+);
+if (validAttrValueIds.length > 0) {
+  params.attributeValueIds = validAttrValueIds.join(",");
+}
+```
+
+#### 2.2 Category Attribute Popover & Checkbox Handling
+Update the dynamic attribute dropdown popover to handle `val.ids: string[]` instead of `val.id`:
 
 ```tsx
-let orderClosed = false;
-const cancelPendingOrder = async () => {
-  if (orderClosed || isPaymentSuccess.current) return;
-  orderClosed = true;
-  try {
-    await api.post(`/order/cancel/${res.data.order.id}`);
-  } catch (err) {
-    console.error("Cancel failed", err);
-  }
-};
+{/* Dynamic Category Attributes (Kg, gm, Stone, etc.) */}
+{categoryAttributes.map((attr) => (
+  <Popover key={attr.name} className="relative">
+    {({ open }) => {
+      // Calculate how many values under this attribute are currently checked
+      const selectedCount = attr.values.filter((v) =>
+        v.ids?.some((id) => activeAttrValueIds.includes(String(id)))
+      ).length;
 
-const options = {
-  key: razorpayKey,
-  amount: res.data.rzpOrder.amount,
-  order_id: res.data.rzpOrder.id,
-  handler: async (response: any) => {
-    isPaymentSuccess.current = true;
-    // ... verify payment
-  },
-  modal: {
-    ondismiss: async function () {
-      setIsRazorpayOpen(false);
-      setLoading(false);
-      if (isPaymentSuccess.current) return;
-      // Trigger cancel when customer closes the modal without paying
-      await cancelPendingOrder();
-      toast.error("Payment cancelled.");
-    },
-  },
-};
+      return (
+        <>
+          <Popover.Button className="inline-flex items-center gap-1 text-xs sm:text-[13px] text-gray-800 hover:text-black font-normal focus:outline-none cursor-pointer transition-colors py-1.5 px-0.5 sm:px-0 sm:py-1">
+            <span>{attr.name}</span>
+            {selectedCount > 0 && (
+              <span className="h-4 w-4 rounded-full bg-black text-white text-[9px] flex items-center justify-center font-bold">
+                {selectedCount}
+              </span>
+            )}
+            <ChevronDown
+              className={`h-3 w-3 text-gray-500 transition-transform duration-200 ${
+                open ? "rotate-180" : ""
+              }`}
+            />
+          </Popover.Button>
 
-const rzp = new (window as any).Razorpay(options);
+          <AutoAlignPopoverPanel className="right-0 sm:right-auto sm:left-0 mt-2 w-52 sm:w-56 max-h-72 overflow-y-auto bg-white rounded-xl shadow-xl border border-gray-200 p-3 ring-1 ring-black/5 animate-in fade-in zoom-in-95 duration-150">
+            <div className="space-y-2">
+              {attr.values.map((val) => {
+                const valIds = (val.ids || []).map(String);
+                const isChecked = valIds.some((id) =>
+                  activeAttrValueIds.includes(id)
+                );
 
-rzp.on("payment.failed", async function (response: any) {
-  toast.error("Payment Failed");
-  if (!isPaymentSuccess.current) {
-    await cancelPendingOrder();
-  }
-});
+                return (
+                  <label
+                    key={val.value}
+                    className="flex items-center gap-2.5 text-xs text-gray-800 cursor-pointer select-none py-1 px-1 rounded-md hover:bg-gray-50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() => {
+                        setActiveAttrValueIds((prev) =>
+                          isChecked
+                            ? prev.filter((id) => !valIds.includes(id))
+                            : Array.from(new Set([...prev, ...valIds]))
+                        );
+                      }}
+                      className="w-3.5 h-3.5 text-black accent-black rounded-[2px] cursor-pointer"
+                    />
+                    <span>{val.value}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </AutoAlignPopoverPanel>
+        </>
+      );
+    }}
+  </Popover>
+))}
+```
 
-rzp.open();
+#### 2.3 Active Filter Badges Removal Logic
+Update the active filter badge list to remove all related IDs when the "X" button is clicked:
+
+```tsx
+{/* Active Filter Chips */}
+{activeAttrValueIds.length > 0 &&
+  categoryAttributes.flatMap((a) =>
+    a.values
+      .filter((v) =>
+        v.ids?.some((id) => activeAttrValueIds.includes(String(id)))
+      )
+      .map((v) => {
+        const vIds = (v.ids || []).map(String);
+        return (
+          <span
+            key={`${a.name}-${v.value}`}
+            className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 border border-stone-200 px-3 py-1 text-xs text-gray-800"
+          >
+            <span>
+              {a.name}: {v.value}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setActiveAttrValueIds((prev) =>
+                  prev.filter((id) => !vIds.includes(id))
+                )
+              }
+              className="hover:text-black cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        );
+      })
+  )}
 ```
 
 ---
 
-## 5. Verification & Safety Guarantees
+## 2. Subcategory Showcase on Category Products Page
 
-1. **Idempotency (No Duplicate Decrements):**  
-   The atomic check `Order.findOneAndUpdate({ _id: data.orderId, stockRestored: { $ne: true } }, { $set: { stockRestored: true } })` ensures that even if a user double-clicks "Cancel" or a webhook arrives concurrently, only **one** execution proceeds. Subsequent calls return immediately.
-2. **Floor Guard at Zero (`$gt: 0`):**  
-   The query filter `{ _id: claimed.couponId, usedCount: { $gt: 0 } }` ensures `usedCount` can **never become negative**, even under edge cases.
-3. **Isolated Error Boundary:**  
-   Coupon restoration is wrapped in an independent `try/catch` block. If the coupon was deleted by an admin, product stock restoration still completes without failure.
-4. **Universal Coverage Across All 4 Pathways:**  
-   Because customer dismissals, webhook failures, admin cancellations, and abandoned order cleanups all invoke `restoreStockNow()`, the coupon is guaranteed to be restored in every scenario.
+### Overview & Goal
+Allows customers to see and navigate between subcategories directly on the Category Product Page (e.g. inside `(A1)VEGETABLE`, they can switch between `All`, `Combo Vegetable`, `Daily Essentials`, etc.) via horizontal scrollable pills/chips. If a category has no subcategories (e.g. `(A2)FISH`), the showcase bar hides automatically.
+
+---
+
+### File: Frontend Implementation
+**Path:** `frontend/src/cart/CategoryProductPage.tsx`
+
+#### 2.1 State Declarations
+Add the following state variables near top of `CategoryProductsPage`:
+
+```typescript
+// Subcategories showcase state
+const [rootCategory, setRootCategory] = useState<{ id: string; name: string } | null>(null);
+const [subcategories, setSubcategories] = useState<{ id: string; name: string; image?: string }[]>([]);
+const [currentCategoryId, setCurrentCategoryId] = useState<string>("");
+```
+
+#### 2.2 Category Hierarchy Resolution in `useEffect`
+Inside the `useEffect` that triggers on `[slug]`:
+
+```typescript
+useEffect(() => {
+  window.scrollTo({ top: 0, behavior: "instant" });
+  setInitialLoading(true);
+  setProducts([]);
+
+  if (slug) {
+    api
+      .get("/user/shop/categories")
+      .then((res) => {
+        const rawList = res.data.categories || [];
+        const normalized: FlatCategory[] = rawList.map((c: any) => ({
+          id: String(c.id ?? c._id),
+          name: c.name,
+          parentId: c.parentId ? String(c.parentId) : null,
+        }));
+
+        // Find currently visited category
+        const matched = rawList.find(
+          (c: any) =>
+            String(c.id) === String(slug) ||
+            String(c._id) === String(slug) ||
+            String(c.code).toLowerCase() === String(slug).toLowerCase() ||
+            String(c.name).toLowerCase() === String(slug).toLowerCase()
+        );
+        if (!matched) return;
+
+        const matchedId = String(matched.id ?? matched._id);
+        setCurrentCategoryId(matchedId);
+
+        // Climb up hierarchy to find root ancestor
+        let rootNode = normalized.find((c) => c.id === matchedId) ?? null;
+        while (rootNode?.parentId) {
+          const parent = normalized.find((c) => c.id === rootNode!.parentId);
+          if (!parent) break;
+          rootNode = parent;
+        }
+
+        if (rootNode?.name && isNaN(Number(rootNode.name.trim()))) {
+          setCategoryName(rootNode.name);
+        }
+
+        // Direct children if viewing parent, or sibling children if viewing child
+        const directChildren = rawList.filter(
+          (c: any) => String(c.parentId) === matchedId
+        );
+        const siblingChildren = matched.parentId
+          ? rawList.filter(
+              (c: any) => String(c.parentId) === String(matched.parentId)
+            )
+          : [];
+        const childCategories =
+          directChildren.length > 0 ? directChildren : siblingChildren;
+
+        let displayParentId = matchedId;
+        if (directChildren.length === 0 && matched.parentId) {
+          displayParentId = String(matched.parentId);
+        }
+        const parentNode =
+          normalized.find((c) => c.id === displayParentId) || rootNode;
+
+        if (childCategories.length > 0 && parentNode) {
+          setRootCategory({ id: parentNode.id, name: parentNode.name });
+          setSubcategories(
+            childCategories.map((c: any) => ({
+              id: String(c.id ?? c._id),
+              name: c.name,
+              image: c.image,
+            }))
+          );
+        } else {
+          setRootCategory(null);
+          setSubcategories([]);
+        }
+      })
+      .catch(() => {
+        setRootCategory(null);
+        setSubcategories([]);
+      });
+  }
+}, [slug]);
+```
+
+#### 2.3 Horizontal Showcase Pills JSX
+Place this JSX directly beneath the `<h1>{categoryName}</h1>` title and immediately before the filter bar:
+
+```tsx
+{/* --- SUBCATEGORY PILLS (Horizontal Scrollable Showcase) --- */}
+{!isCategoryEmpty && subcategories.length > 0 && (
+  <div className="mb-5 -mt-1 flex items-center gap-2 overflow-x-auto pb-2 scrollbar-none [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+    {/* All Pill */}
+    <button
+      type="button"
+      onClick={() => {
+        if (rootCategory) navigate(`/categories/${rootCategory.id}`);
+      }}
+      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all duration-200 shrink-0 cursor-pointer ${
+        currentCategoryId === rootCategory?.id
+          ? "bg-gray-900 text-white shadow-xs"
+          : "bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200/80"
+      }`}
+    >
+      All
+    </button>
+
+    {/* Subcategory Pills */}
+    {subcategories.map((sub) => {
+      const isSelected = currentCategoryId === sub.id;
+      const imgUrl = sub.image ? resolveAssetUrl(sub.image) : undefined;
+      return (
+        <button
+          key={sub.id}
+          type="button"
+          onClick={() => navigate(`/categories/${sub.id}`)}
+          className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all duration-200 shrink-0 cursor-pointer ${
+            isSelected
+              ? "bg-gray-900 text-white shadow-xs"
+              : "bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200/80"
+          }`}
+        >
+          {imgUrl && (
+            <img
+              src={imgUrl}
+              alt={sub.name}
+              className="w-4 h-4 rounded-full object-cover shrink-0"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = "none";
+              }}
+            />
+          )}
+          <span>{sub.name}</span>
+        </button>
+      );
+    })}
+  </div>
+)}
+```
+
+---
+
+## 3. Verification Checklist
+
+1. **Build Verification:**
+   - Run `npx tsc --noEmit` in `frontend` (should pass with 0 errors).
+   - Run `npx tsc` in `backend` (should pass with 0 errors).
+2. **Filter Testing:**
+   - Open a category with dynamic attribute filters (e.g. `(A1)VEGETABLE` or `(A2)FISH` with `Kg`).
+   - Select multiple filter options.
+   - Verify that HTTP status is `200 OK` (no 500 error) and only matching products appear.
+3. **Subcategory Showcase Testing:**
+   - Open a category with subcategories (`(A1)VEGETABLE`).
+   - Check that `[ All ]` is active by default.
+   - Click a subcategory pill (e.g. `[ Combo Vegetable ]`). Verify that the URL updates, products reload, and the clicked pill is highlighted in solid black.
+   - Click `[ All ]` to return to the full list.
+   - Open a category without subcategories (`(A2)FISH`). Verify that the subcategory pill bar is hidden.
